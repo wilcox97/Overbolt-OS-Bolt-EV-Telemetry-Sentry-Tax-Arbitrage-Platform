@@ -540,6 +540,14 @@ class OverBoltViewModel(application: Application) : AndroidViewModel(application
         obdClient.connectByMacAddress(macAddress)
     }
 
+    val chargeCheckLines = obdClient.chargeCheckLines
+
+    fun connectWifiAdapter(endpoint: String) = obdClient.connectWifi(endpoint)
+
+    fun runChargeCheck() {
+        if (!obdClient.runChargeCheck()) postStatus("Connect to the adapter first.")
+    }
+
     fun disconnectVgate() {
         obdClient.disconnect()
     }
@@ -1019,13 +1027,6 @@ class OverBoltViewModel(application: Application) : AndroidViewModel(application
                 )
             )
             postStatus("Saved 96-cell & 12V battery snapshot (Delta: ${String.format(Locale.US, "%.1f", t.cellDeltaMillivolts)} mV, SOH: ${String.format(Locale.US, "%.1f", sohPct)}%).")
-        }
-    }
-
-    fun clearObdDtcFaults() {
-        viewModelScope.launch {
-            val ok = obdClient.clearStoredDtcFaults()
-            postStatus(if (ok) "Sent Mode 04 Clear DTC command — cleared stored EV fault codes." else "Could not clear DTCs — verify Vgate BLE connection.")
         }
     }
 

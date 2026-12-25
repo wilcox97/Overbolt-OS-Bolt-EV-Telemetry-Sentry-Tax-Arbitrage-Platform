@@ -382,17 +382,10 @@ fun BatteryHealthScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Bolt EV Fault Decoder & Clearer",
+                        text = "Bolt EV Fault Decoder (read-only)",
                         style = MaterialTheme.typography.titleMedium,
                         modifier = Modifier.weight(1f)
                     )
-                    OutlinedButton(
-                        onClick = { viewModel.clearObdDtcFaults() },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                        modifier = Modifier.testTag("clear_dtc_mode04_btn")
-                    ) {
-                        Text("Clear DTC", maxLines = 1, softWrap = false)
-                    }
                 }
 
                 if (telemetry.activeDtcCodes.isNotEmpty()) {

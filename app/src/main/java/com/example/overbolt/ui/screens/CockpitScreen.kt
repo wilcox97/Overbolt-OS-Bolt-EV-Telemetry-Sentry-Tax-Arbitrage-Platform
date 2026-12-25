@@ -362,6 +362,9 @@ fun CockpitScreen(
             }
         }
 
+        // 2B. WI-FI ADAPTER (WiCAN) + READ-ONLY CHARGING CHECK — added in the Wi-Fi fork
+        item { WifiAdapterCard(viewModel = viewModel, statusDetail = telemetry.statusDetail) }
+
         // 3. VGATE ICAR PRO 2S BLE CONNECTION & OPTIONAL BENCH SAFETY SIMULATOR
         item {
             CockpitCard {

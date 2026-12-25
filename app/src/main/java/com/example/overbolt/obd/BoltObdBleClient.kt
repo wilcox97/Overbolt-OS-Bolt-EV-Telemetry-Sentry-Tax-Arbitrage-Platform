@@ -14,12 +14,15 @@ import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
 import com.example.overbolt.diagnostics.OverBoltDebugLogger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -28,9 +31,12 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.InetAddress
+import java.net.Socket
 import java.util.Locale
 import java.util.UUID
 import kotlin.math.abs
@@ -208,6 +214,15 @@ class BoltObdBleClient(
     private var classicIn: InputStream? = null
     private var classicOut: OutputStream? = null
 
+    // Wi-Fi (TCP) adapter such as a WiCAN. Added in the Wi-Fi fork.
+    @Volatile
+    private var wifiSocket: Socket? = null
+    private var wifiSilentReplies = 0
+    private var chargeCheckJob: Job? = null
+
+    private val _chargeCheckLines = MutableStateFlow<List<String>>(emptyList())
+    val chargeCheckLines: StateFlow<List<String>> = _chargeCheckLines.asStateFlow()
+
     private val bufferLock = Any()
     private val responseBuffer = StringBuilder()
     @Volatile
@@ -291,7 +306,7 @@ class BoltObdBleClient(
         manualDisconnectRequested = false
         bleReconnectAttempts = 0
         stopSafetySimulation()
-        if (bluetoothGatt != null || classicSocket != null) {
+        if (bluetoothGatt != null || classicSocket != null || wifiSocket != null) {
             OverBoltDebugLogger.logObd("SCAN", "Closing existing OBD link before rescanning")
             disconnectInternal(updateUi = false)
         }
@@ -456,6 +471,98 @@ class BoltObdBleClient(
                 statusDetail = msg
             )
         }
+    }
+
+    // =====================================================================================
+    // WI-FI (TCP) ADAPTER, e.g. WiCAN — added in the Wi-Fi fork
+    // =====================================================================================
+    fun connectWifi(endpointText: String) {
+        val endpoint = WifiElmLink.parseEndpoint(endpointText)
+        if (endpoint == null) {
+            _telemetry.value = _telemetry.value.copy(statusDetail = "That address doesn't look right. Example: 192.168.1.50:35000")
+            return
+        }
+        val (host, port) = endpoint
+        val label = "Wi-Fi $host:$port"
+        manualDisconnectRequested = false
+        stopSafetySimulation()
+        disconnectInternal(updateUi = false)
+        _telemetry.value = _telemetry.value.copy(
+            connectionState = ObdConnectionState.CONNECTING_GATT,
+            connectedDeviceLabel = label,
+            statusDetail = "Connecting to $host:$port..."
+        )
+        OverBoltDebugLogger.logObd("WIFI_CONNECT", "Connecting to $host:$port")
+        pollingJob = scope.launch(Dispatchers.IO) {
+            val opened = runCatching {
+                WifiElmLink.open(host, port) { socket -> pinToLocalWifi(socket, host) }
+            }
+            val socket = opened.getOrNull()
+            if (!isActive) {
+                runCatching { socket?.close() }
+                return@launch
+            }
+            if (socket == null) {
+                val why = opened.exceptionOrNull()?.message ?: "unknown error"
+                OverBoltDebugLogger.logObd("WIFI_FAIL", why)
+                _telemetry.value = _telemetry.value.copy(
+                    connectionState = ObdConnectionState.DISCONNECTED,
+                    statusDetail = "Could not reach $host:$port ($why)"
+                )
+                return@launch
+            }
+            wifiSilentReplies = 0
+            wifiSocket = socket
+            _telemetry.value = _telemetry.value.copy(
+                connectionState = ObdConnectionState.INITIALIZING_ELM327,
+                statusDetail = "Wi-Fi linked ($label) — starting adapter..."
+            )
+            runElm327BoltPollingLoopInternal()
+        }
+    }
+
+    /**
+     * If the address is on the phone's own Wi-Fi, use Wi-Fi even when that network has no internet
+     * (as with the WiCAN's own hotspot). Tailscale/VPN addresses are left on the normal route.
+     */
+    private fun pinToLocalWifi(socket: Socket, host: String) {
+        runCatching {
+            val address = InetAddress.getByName(host)
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            @Suppress("DEPRECATION")
+            val wifi = cm.allNetworks.firstOrNull { net ->
+                val isWifi = cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+                val isVpn = cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+                isWifi && !isVpn && cm.getLinkProperties(net)?.routes.orEmpty().any { !it.isDefaultRoute && it.matches(address) }
+            }
+            wifi?.bindSocket(socket)
+        }
+    }
+
+    private fun onWifiLinkLost() {
+        OverBoltDebugLogger.logObd("WIFI_LOST", "Adapter stopped answering")
+        runCatching { wifiSocket?.close() }
+        wifiSocket = null
+        wifiSilentReplies = 0
+        _telemetry.value = _telemetry.value.copy(
+            connectionState = ObdConnectionState.DISCONNECTED,
+            statusDetail = "Lost the Wi-Fi adapter. Tap Connect to try again."
+        )
+    }
+
+    /** Pauses normal polling, runs the read-only charging check once, then resumes polling. */
+    fun runChargeCheck(): Boolean {
+        if (_telemetry.value.connectionState != ObdConnectionState.CONNECTED_LIVE_CAN) return false
+        if (chargeCheckJob?.isActive == true) return true
+        _chargeCheckLines.value = listOf("Reading... this can take up to a minute.")
+        chargeCheckJob = scope.launch(Dispatchers.IO) {
+            pollingJob?.cancelAndJoin()
+            val lines = SparkyChargeCheck.run { cmd -> sendAtOrPidCommand(cmd) }
+            _chargeCheckLines.value = lines
+            lines.forEach { OverBoltDebugLogger.logObd("CHARGE_CHECK", it) }
+            if (bluetoothGatt != null || classicSocket != null || wifiSocket != null) startElm327BoltPollingLoop()
+        }
+        return true
     }
 
     @SuppressLint("MissingPermission")
@@ -731,6 +838,24 @@ class BoltObdBleClient(
      */
     @SuppressLint("MissingPermission")
     suspend fun sendAtOrPidCommand(command: String, timeoutMs: Long = 2200L): String = commandMutex.withLock {
+        // Path W: Wi-Fi TCP adapter (WiCAN)
+        val wifi = wifiSocket
+        if (wifi != null) {
+            val reply = withContext(Dispatchers.IO) {
+                runCatching {
+                    WifiElmLink.exchange(wifi.getInputStream(), wifi.getOutputStream(), command, timeoutMs)
+                }.getOrDefault("")
+            }
+            if (reply.isBlank()) {
+                wifiSilentReplies++
+                // An ELM adapter always answers something, so this much silence means the link is dead.
+                if (wifiSilentReplies >= 6 && wifiSocket === wifi) onWifiLinkLost()
+            } else {
+                wifiSilentReplies = 0
+            }
+            return@withLock reply
+        }
+
         val payload = "$command\r".toByteArray(Charsets.UTF_8)
 
         // Path A: Bluetooth Classic SPP RFCOMM socket (Android-Vlink)
@@ -824,7 +949,11 @@ class BoltObdBleClient(
             val rvProbe = sendAtOrPidCommand("ATRV", 1500L).trim()
             appendObdTrace("ATRV probe -> ${rvProbe.ifBlank { "(silent)" }}")
             if (!rvProbe.contains("V", true)) {
-                val errMsg = "Vgate BLE connected but ELM327 did not reply to ATZ/ATRV. Unplug & re-seat Vgate or check Bluetooth."
+                val errMsg = if (wifiSocket != null) {
+                    "Wi-Fi connected, but the adapter did not answer. Close Voltage and check the port and ELM327 mode."
+                } else {
+                    "Vgate BLE connected but ELM327 did not reply to ATZ/ATRV. Unplug & re-seat Vgate or check Bluetooth."
+                }
                 OverBoltDebugLogger.logObd("ELM_NO_REPLY", errMsg)
                 _telemetry.value = _telemetry.value.copy(
                     connectionState = ObdConnectionState.DISCONNECTED,
@@ -875,7 +1004,7 @@ class BoltObdBleClient(
             sendAtOrPidCommand("AT SH $txHeader")
         }
 
-        while (pollingJob?.isActive != false && (bluetoothGatt != null || classicSocket != null)) {
+        while (pollingJob?.isActive != false && (bluetoothGatt != null || classicSocket != null || wifiSocket != null)) {
             try {
                 // ------------------------------------------------------------------
                 // 1. DIRECT 12V PIN 16 VOLTAGE (`ATRV` — NEVER wakes the CAN bus!)
@@ -1573,24 +1702,6 @@ class BoltObdBleClient(
     private fun String.cleanShort(): String =
         this.replace("\r", " ").replace("\n", " ").replace(">", "").trim().take(24)
 
-    /** Sends Mode 04 clear DTC command to clear buggy public DCFC handshake check-engine codes. */
-    suspend fun clearStoredDtcFaults(): Boolean {
-        OverBoltDebugLogger.logUiPress("CLEAR_DTC_MODE04", "Attempting OBD Mode 04 DTC clear")
-        if (_telemetry.value.isSafetySimulationActive) {
-            _telemetry.value = _telemetry.value.copy(activeDtcCodes = emptyList())
-            return true
-        }
-        sendAtOrPidCommand("AT CRA")
-        sendAtOrPidCommand("AT SH ${BoltObdPidDictionary.HEADER_BROADCAST_STANDARD}")
-        val reply = sendAtOrPidCommand(BoltObdPidDictionary.CMD_CLEAR_STORED_DTCS)
-        val ok = reply.contains("44") || reply.contains("OK")
-        OverBoltDebugLogger.logObd("CLEAR_DTC_RESULT", "reply='${reply.cleanShort()}' ok=$ok")
-        if (ok) {
-            _telemetry.value = _telemetry.value.copy(activeDtcCodes = emptyList())
-        }
-        return ok
-    }
-
     @SuppressLint("MissingPermission")
     fun disconnect() {
         manualDisconnectRequested = true
@@ -1608,7 +1719,11 @@ class BoltObdBleClient(
             bluetoothGatt?.disconnect()
             bluetoothGatt?.close()
         }
+        chargeCheckJob?.cancel()
         runCatching { classicSocket?.close() }
+        runCatching { wifiSocket?.close() }
+        wifiSocket = null
+        wifiSilentReplies = 0
         bluetoothGatt = null
         writeCharacteristic = null
         notifyCharacteristic = null
@@ -1619,7 +1734,7 @@ class BoltObdBleClient(
         if (updateUi) {
             _telemetry.value = BoltLiveTelemetry(
                 connectionState = ObdConnectionState.DISCONNECTED,
-                statusDetail = "Disconnected — Tap Scan Vgate iCar Pro 2S when in your Bolt"
+                statusDetail = "Disconnected — connect over Wi-Fi or scan for a Bluetooth adapter"
             )
         }
     }

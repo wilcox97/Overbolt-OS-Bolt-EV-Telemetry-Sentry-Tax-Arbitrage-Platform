@@ -1,5 +1,8 @@
 # OverBolt OS
 
+> **Wi-Fi fork (modified from the original OverBolt OS):** adds a Wi-Fi/TCP adapter connection (WiCAN, port 35000) and a read-only charging check, and removes the Clear DTC button. The debug build uses a separate app ID so it installs beside the original.
+
+
 ![OverBolt OS Banner](docs/assets/overbolt_github_banner.jpg)
 
 **Open-source Android EV & automotive command center: 2021 Chevrolet Bolt EV dual-radio OBD2 cockpit (Classic SPP priority + BLE 5.2 failover, multi-ECU 7E4/7E1/7E2/241/7DF polling, plus Pluggable Hardware Profiles for any Android phone, car & dash cam), native Android Auto CarAppLibrary dash app with 10.2" Dash Video Theater (signed-in YouTube MediaProjection + zero-permission WebView fallback), Fuel Efficiency & 6-Tab IRS Tax Ledger, FIFO energy pool, Driver Safety/TOU/Gig/Sensory AAC suite, on-demand 96-cell battery health & auto-advancing OBD baseline vault, Adaptive Sentry Mode, Passenger Care & Guest Speaker Mode, Biometric Police Traffic Stop Shield, Always-On Diagnostic Flight Recorder, hardened LILYGO T-SIM7670G-S3 firmware, and Amazfit Balance 2 watch companion.**
